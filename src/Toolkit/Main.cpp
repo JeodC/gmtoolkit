@@ -42,6 +42,7 @@ extern uint32_t parse_flag_list(const char* s);
 extern int toggle_flags_and_uid_in_file(const char* path, uint32_t set_mask, uint32_t clear_mask);
 
 extern int set_bytecode_version(const char* path, int target);
+extern int gms2_room_instances(const char* path);
 
 extern "C" int compress_audio(const char* data_win_path, size_t min_size, int bitrate, bool downmix, int resample,
                               bool recompress, bool process_audiogroups, bool verbose, unsigned threads);
@@ -142,6 +143,8 @@ static void usage(const char* prog) {
                       "                                  Drives astcenc texture encoding, repack,\n"
                       "                                  and audio compression (one OGG encoder\n"
                       "  --bytecode-version N            Retarget GEN8.BytecodeVersion (15 -> 16 today)\n"
+                      "  --gms2-room-instances           Rewrite GMS 1.x room instances as the GMS2 record\n"
+                      "                                  (for a GMS 1.x game on a GMS2 runner)\n"
                       "  --externalize-textures DIR      Externalize each TXTR atlas to DIR/<idx>.pvr\n"
                       "                                  (one PVR per atlas, ASTC-compressed)\n"
                       "  --repack                        Bin-pack TPIs into tighter atlases (inline,\n"
@@ -268,6 +271,8 @@ int main(int argc, char** argv) {
                 return 2;
         } else if (!strcmp(argv[i], "--bytecode-version") && i + 1 < argc) {
             opt.bytecode_target = (int)strtol(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "--gms2-room-instances")) {
+            opt.gms2_room_instances = true;
         } else if (!strcmp(argv[i], "--keep-color") && i + 1 < argc) {
             const char* s = argv[++i];
             while (*s) {
@@ -484,7 +489,8 @@ int main(int argc, char** argv) {
 
     bool want_textures = !opt.externalize_dir.empty() || opt.repack;
     bool any_op = want_textures || (opt.bytecode_target != 0) || (opt.set_flags || opt.clear_flags) ||
-                  opt.compress_audio || !opt.shader_patches.empty() || !opt.code_patches.empty();
+                  opt.compress_audio || !opt.shader_patches.empty() || !opt.code_patches.empty() ||
+                  opt.gms2_room_instances;
     if (!any_op) {
         Gmtoolkit::tprint("Nothing to do. Pass at least one operation.\n\n");
         usage(argv[0]);
@@ -608,6 +614,10 @@ int main(int argc, char** argv) {
     if (opt.bytecode_target != 0) {
         if (set_bytecode_version(work, opt.bytecode_target) != 0)
             return 10;
+    }
+    if (opt.gms2_room_instances) {
+        if (gms2_room_instances(work) != 0)
+            return 15;
     }
 
     if (!opt.shader_patches.empty()) {

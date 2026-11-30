@@ -380,6 +380,9 @@ int load_config_json(const char* path, Options& opt) {
             if (j.read_int(&v) != 0)
                 return -1;
             opt.bytecode_target = (int)v;
+        } else if (key == "gms2_room_instances") {
+            if (j.read_bool(&opt.gms2_room_instances) != 0)
+                return -1;
         } else if (key == "game") {
             if (j.read_quoted(opt.game) != 0)
                 return -1;

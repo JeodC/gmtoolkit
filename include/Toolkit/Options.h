@@ -11,6 +11,7 @@
 
 struct Options {
     int bytecode_target = 0;
+    bool gms2_room_instances = false;
     std::string externalize_dir;
     bool repack = false;
     uint32_t set_flags = 0;

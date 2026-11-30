@@ -93,7 +93,32 @@ static const size_t ROOM_HDR_BACKGROUNDS = 0x28;
 static const size_t ROOM_HDR_VIEWS = 0x2C;
 static const size_t ROOM_HDR_GAMEOBJECTS = 0x30;
 static const size_t ROOM_HDR_TILES = 0x34;
-static const size_t GAMEOBJECT_SIZE_BC15 = 36;
+static const size_t GAMEOBJECT_SIZE_BC15 = 36; // x y object id creation-code scale-x scale-y color rotation
+static const size_t GAMEOBJECT_SIZE_BC16 = 40; // + pre-create code
+static const size_t GAMEOBJECT_SIZE_GMS2 = 48; // + image speed and image index before color
+
+using GoTransform = void (*)(const uint8_t* src, uint8_t* dst);
+
+// Bytecode 16 adds a u32 tail (PreCreateCodeId, 0xFFFFFFFF for "none") to each GameObject record.
+static void record_bc15_to_bc16(const uint8_t* s, uint8_t* d) {
+    memcpy(d, s, GAMEOBJECT_SIZE_BC15);
+    w_u32(d + 36, 0xFFFFFFFFu);
+}
+
+static void record_bc15_to_gms2(const uint8_t* s, uint8_t* d) {
+    memcpy(d, s, 28);
+    w_u32(d + 28, 0x3F800000u); // image speed 1.0
+    w_u32(d + 32, 0);
+    memcpy(d + 36, s + 28, 8);
+    w_u32(d + 44, 0xFFFFFFFFu);
+}
+
+static void record_bc16_to_gms2(const uint8_t* s, uint8_t* d) {
+    memcpy(d, s, 28);
+    w_u32(d + 28, 0x3F800000u);
+    w_u32(d + 32, 0);
+    memcpy(d + 36, s + 28, 12);
+}
 
 struct RoomInfo {
     size_t old_room_off;
@@ -123,13 +148,14 @@ static int parse_room(const uint8_t* buf, size_t buf_len, size_t room_off, RoomI
     return 0;
 }
 
-// Bytecode 16 adds a u32 tail (PreCreateCodeId, 0xFFFFFFFF for "none") to each GameObject record.
-// Walk ROOM, expand every GO entry by 4 bytes, and fix up the in-room pointer table to match.
-// The chunk is padded so the chunks after it move by a multiple of 0x80, which keeps TXTR blobs aligned.
-static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room_payload_off, size_t room_payload_size,
-                                 uint8_t** out_new_bytes, size_t* out_new_size, size_t* out_total_shift) {
-    if (room_payload_size < 4)
+// Walk ROOM, rewrite every GO entry with `transform`, and fix up the in-room pointer table to match.
+// `align` pads the chunk so the chunks after it move by a multiple of it (0x80 keeps TXTR blobs aligned).
+static int rebuild_room(const uint8_t* win, size_t win_len, size_t room_payload_off, size_t room_payload_size,
+                        size_t old_size, size_t new_size, GoTransform transform, size_t align, uint8_t** out_new_bytes,
+                        size_t* out_new_size, size_t* out_total_shift) {
+    if (room_payload_size < 4 || new_size < old_size)
         return -1;
+    const size_t grow = new_size - old_size;
     uint32_t n_rooms = r_u32(win + room_payload_off);
     if (n_rooms == 0) {
         uint8_t* copy = (uint8_t*)malloc(room_payload_size);
@@ -160,9 +186,10 @@ static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room
     size_t total_shift = 0;
     for (uint32_t i = 0; i < n_rooms; i++) {
         shift_at[i] = total_shift;
-        total_shift += (size_t)rooms[i].go_count * 4;
+        total_shift += (size_t)rooms[i].go_count * grow;
     }
-    size_t tail_shift = (total_shift + 0x7F) & ~(size_t)0x7F;
+    size_t pad = align > 1 ? (align - total_shift % align) % align : 0;
+    size_t tail_shift = total_shift + pad;
     size_t room_payload_end = room_payload_off + room_payload_size;
 
     size_t new_payload_size = room_payload_size + tail_shift;
@@ -176,12 +203,12 @@ static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room
         size_t new_room_off = old_room_ptrs[i] + shift_at[i];
         w_u32(out + 4 + i * 4, (uint32_t)new_room_off);
         rooms[i].new_room_off = new_room_off;
-        rooms[i].new_room_end = rooms[i].old_room_end + shift_at[i] + (size_t)rooms[i].go_count * 4;
+        rooms[i].new_room_end = rooms[i].old_room_end + shift_at[i] + (size_t)rooms[i].go_count * grow;
     }
 
     for (uint32_t i = 0; i < n_rooms; i++) {
         RoomInfo& r = rooms[i];
-        size_t room_local_shift = (size_t)r.go_count * 4;
+        size_t room_local_shift = (size_t)r.go_count * grow;
         size_t src_off = r.old_room_off;
         size_t dst_off = r.new_room_off;
 
@@ -209,25 +236,28 @@ static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room
         memcpy(DST(views_new_off), SRC(r.old_views_ptr), views_size);
         shift_list_ptrtable(out, views_new_off - room_payload_off, views_size, 0, (int32_t)shift_at[i]);
 
+        // Records follow the pointer table in order, then the tile list.
+        size_t entries_old_start = r.old_go_ptr + 4 + (size_t)r.go_count * 4;
+        if (r.old_tiles_ptr != entries_old_start + (size_t)r.go_count * old_size) {
+            free(out);
+            return -4;
+        }
         size_t go_new_off = r.old_go_ptr + shift_at[i];
         w_u32(DST(go_new_off), r.go_count);
         for (uint32_t j = 0; j < r.go_count; j++) {
             uint32_t old_go_off = r_u32(SRC(r.old_go_ptr + 4 + j * 4));
-            uint32_t new_go_off = (uint32_t)(old_go_off + shift_at[i] + (size_t)j * 4);
+            if (old_go_off != entries_old_start + (size_t)j * old_size) {
+                free(out);
+                return -4;
+            }
+            uint32_t new_go_off = (uint32_t)(old_go_off + shift_at[i] + (size_t)j * grow);
             w_u32(DST(go_new_off + 4 + j * 4), new_go_off);
         }
-        size_t entries_old_start = r.old_go_ptr + 4 + (size_t)r.go_count * 4;
         size_t entries_new_start = go_new_off + 4 + (size_t)r.go_count * 4;
-        (void)entries_new_start;
-        if (r.go_count > 0) {
-            uint32_t p0 = r_u32(SRC(r.old_go_ptr + 4));
-            if (p0 != entries_old_start) {}
-        }
         for (uint32_t j = 0; j < r.go_count; j++) {
-            size_t src_go_off = entries_old_start + (size_t)j * GAMEOBJECT_SIZE_BC15;
-            size_t dst_go_off = entries_new_start + (size_t)j * (GAMEOBJECT_SIZE_BC15 + 4);
-            memcpy(DST(dst_go_off), SRC(src_go_off), GAMEOBJECT_SIZE_BC15);
-            w_u32(DST(dst_go_off + GAMEOBJECT_SIZE_BC15), 0xFFFFFFFFu);
+            size_t src_go_off = entries_old_start + (size_t)j * old_size;
+            size_t dst_go_off = entries_new_start + (size_t)j * new_size;
+            transform(SRC(src_go_off), DST(dst_go_off));
         }
 
         size_t tiles_size = r.old_room_end - r.old_tiles_ptr;
@@ -368,9 +398,9 @@ static void fix_code_name_strings(uint8_t* buf, size_t payload_off, size_t paylo
     }
 }
 
-// Expand every ROOM GameObject by 4 bytes, slide everything after, fix up pointers across chunks,
-// append the LANG and GLOB chunks that BC16 expects, and bump GEN8.BytecodeVersion to 16.
-static int upgrade_15_to_16(const char* path) {
+// Rewrite every ROOM GameObject with rebuild_room, slide everything after, and fix up pointers across chunks.
+static int grow_room(const char* path, size_t old_size, size_t new_size, GoTransform transform, size_t align,
+                     bool to_bc16) {
     MappedFile mf;
     if (mapped_file_open(path, &mf) != 0) {
         perror(path);
@@ -383,18 +413,6 @@ static int upgrade_15_to_16(const char* path) {
     }
     size_t file_size = mf.size;
     uint8_t* buf = mf.data;
-
-    uint32_t major = r_u32(buf + 0x10 + 0x2C);
-    uint32_t build = r_u32(buf + 0x10 + 0x38);
-    bool gms2_padding = (major >= 2) || (major == 1 && build >= 9999);
-    if (gms2_padding) {
-        Gmtoolkit::tprint("Refusing bc15->16 on a GMS 1.4+/2.x file (Major=%u, Build=%u): "
-                          "16-byte chunk-alignment + chunk-after-ROOM slide interactions "
-                          "aren't yet handled.\n",
-                          major, build);
-        mapped_file_close(&mf);
-        return -1;
-    }
 
     std::vector<ChunkLoc> chunks;
     if (collect_chunks(buf, file_size, chunks) != 0) {
@@ -412,14 +430,19 @@ static int upgrade_15_to_16(const char* path) {
     uint8_t* new_room_payload = NULL;
     size_t new_room_size = 0;
     size_t total_shift = 0;
-    if (rebuild_room_15_to_16(buf, file_size, room->payload_off, room->payload_size, &new_room_payload, &new_room_size,
-                              &total_shift) != 0) {
-        Gmtoolkit::err("ROOM rebuild failed");
+    const char* tag = to_bc16 ? "[BYTECODE]" : "[ROOM]";
+    if (int r = rebuild_room(buf, file_size, room->payload_off, room->payload_size, old_size, new_size, transform,
+                             align, &new_room_payload, &new_room_size, &total_shift);
+        r != 0) {
+        if (r == -4)
+            Gmtoolkit::err("ROOM rebuild failed: GameObject records are not %zu bytes long in list order", old_size);
+        else
+            Gmtoolkit::err("ROOM rebuild failed");
         mapped_file_close(&mf);
         return -1;
     }
 
-    Gmtoolkit::tprint("[BYTECODE] ROOM grows %zu -> %zu bytes (+%zu for GameObject expansion)\n", room->payload_size,
+    Gmtoolkit::tprint("%s ROOM grows %zu -> %zu bytes (+%zu for GameObject expansion)\n", tag, room->payload_size,
                       new_room_size, total_shift);
 
     std::vector<uint32_t> old_string_positions;
@@ -446,12 +469,12 @@ static int upgrade_15_to_16(const char* path) {
         std::sort(old_pointer_targets.begin(), old_pointer_targets.end());
         old_pointer_targets.erase(std::unique(old_pointer_targets.begin(), old_pointer_targets.end()),
                                   old_pointer_targets.end());
-        Gmtoolkit::tprint("[BYTECODE] Collected %zu string-content + %zu total pointer targets\n",
+        Gmtoolkit::tprint("%s Collected %zu string-content + %zu total pointer targets\n", tag,
                           old_string_positions.size(), old_pointer_targets.size());
     }
 
-    size_t lang_total = 20;
-    size_t glob_total = 12;
+    size_t lang_total = to_bc16 ? 20 : 0;
+    size_t glob_total = to_bc16 ? 12 : 0;
     size_t new_file_size = file_size + total_shift + lang_total + glob_total;
     uint8_t* out = (uint8_t*)malloc(new_file_size);
     if (!out) {
@@ -493,7 +516,7 @@ static int upgrade_15_to_16(const char* path) {
 
     for (auto& c : new_chunks) {
         if (memcmp(c.name, "ROOM", 4) == 0)
-            continue; // rebuild_room_15_to_16 moved its name and caption pointers
+            continue; // rebuild_room moved its name and caption pointers
         if (memcmp(c.name, "TXTR", 4) == 0) {
             fix_txtr_blob_offs(out, c.payload_off, c.payload_size, (int32_t)total_shift);
             continue;
@@ -536,23 +559,25 @@ static int upgrade_15_to_16(const char* path) {
                                (int32_t)total_shift);
     }
 
-    size_t append_off = tail_new_start + tail_len;
-    uint8_t lang[20] = { 0 };
-    memcpy(lang, "LANG", 4);
-    w_u32(lang + 4, 12);
-    w_u32(lang + 8, 1);
-    memcpy(out + append_off, lang, 20);
-    append_off += 20;
+    if (to_bc16) {
+        size_t append_off = tail_new_start + tail_len;
+        uint8_t lang[20] = { 0 };
+        memcpy(lang, "LANG", 4);
+        w_u32(lang + 4, 12);
+        w_u32(lang + 8, 1);
+        memcpy(out + append_off, lang, 20);
+        append_off += 20;
 
-    uint8_t glob[12] = { 0 };
-    memcpy(glob, "GLOB", 4);
-    w_u32(glob + 4, 4);
-    memcpy(out + append_off, glob, 12);
-    append_off += 12;
+        uint8_t glob[12] = { 0 };
+        memcpy(glob, "GLOB", 4);
+        w_u32(glob + 4, 4);
+        memcpy(out + append_off, glob, 12);
+        append_off += 12;
+        out[0x11] = 16;
+    }
 
     uint32_t new_form_size = (uint32_t)(new_file_size - 8);
     w_u32(out + 4, new_form_size);
-    out[0x11] = 16;
 
     if (Gmtoolkit::spew(path, out, new_file_size) != 0) {
         perror(path);
@@ -560,12 +585,107 @@ static int upgrade_15_to_16(const char* path) {
         return -1;
     }
 
-    Gmtoolkit::tprint("[BYTECODE] 15 -> 16 complete: file %zu -> %zu (+%zu ROOM expansion, "
-                      "+32 LANG+GLOB)\n",
-                      file_size, new_file_size, total_shift);
+    if (to_bc16)
+        Gmtoolkit::tprint("[BYTECODE] 15 -> 16 complete: file %zu -> %zu (+%zu ROOM expansion, "
+                          "+32 LANG+GLOB)\n",
+                          file_size, new_file_size, total_shift);
+    else
+        Gmtoolkit::tprint("[ROOM] GMS2 room instances complete: file %zu -> %zu (+%zu ROOM expansion)\n", file_size,
+                          new_file_size, total_shift);
 
     free(out);
     return 0;
+}
+
+// Expand every ROOM GameObject by 4 bytes, slide everything after, fix up pointers across chunks,
+// append the LANG and GLOB chunks that BC16 expects, and bump GEN8.BytecodeVersion to 16.
+static int upgrade_15_to_16(const char* path) {
+    MappedFile mf;
+    if (mapped_file_open(path, &mf) != 0) {
+        perror(path);
+        return -1;
+    }
+    if (mf.size <= 0x60) {
+        Gmtoolkit::err("data file too small");
+        mapped_file_close(&mf);
+        return -1;
+    }
+    uint32_t major = r_u32(mf.data + 0x10 + 0x2C);
+    uint32_t build = r_u32(mf.data + 0x10 + 0x38);
+    mapped_file_close(&mf);
+    bool gms2_padding = (major >= 2) || (major == 1 && build >= 9999);
+    if (gms2_padding) {
+        Gmtoolkit::tprint("Refusing bc15->16 on a GMS 1.4+/2.x file (Major=%u, Build=%u): "
+                          "16-byte chunk-alignment + chunk-after-ROOM slide interactions "
+                          "aren't yet handled.\n",
+                          major, build);
+        return -1;
+    }
+    return grow_room(path, GAMEOBJECT_SIZE_BC15, GAMEOBJECT_SIZE_BC16, record_bc15_to_bc16, 0x80, true);
+}
+
+// GMS2 runners read room instances as the 48-byte GMS2 record whatever the file's version. Rewrite a GMS 1.x file's
+// records that way.
+int gms2_room_instances(const char* path) {
+    MappedFile mf;
+    if (mapped_file_open(path, &mf) != 0) {
+        perror(path);
+        return -1;
+    }
+    if (mf.size <= 0x60) {
+        Gmtoolkit::err("data file too small");
+        mapped_file_close(&mf);
+        return -1;
+    }
+    uint32_t major = r_u32(mf.data + 0x10 + 0x2C);
+    uint8_t bytecode = mf.data[0x11];
+    if (major >= 2) {
+        mapped_file_close(&mf);
+        Gmtoolkit::tprint("[ROOM] GMS2 file: room instances already use the GMS2 record.\n");
+        return 0;
+    }
+    size_t old_size = bytecode >= 16 ? GAMEOBJECT_SIZE_BC16 : GAMEOBJECT_SIZE_BC15;
+
+    // A file already rewritten keeps its GEN8, so read the record size off the first room with instances.
+    size_t stored = 0;
+    std::vector<ChunkLoc> chunks;
+    const ChunkLoc* room = NULL;
+    if (collect_chunks(mf.data, mf.size, chunks) == 0)
+        room = find_chunk_loc(chunks, "ROOM");
+    if (!room) {
+        Gmtoolkit::err("No ROOM chunk");
+        mapped_file_close(&mf);
+        return -1;
+    }
+    uint32_t n_rooms = room->payload_size >= 4 ? r_u32(mf.data + room->payload_off) : 0;
+    for (uint32_t i = 0; i < n_rooms && !stored; i++) {
+        if (room->payload_off + 4 + (size_t)i * 4 + 4 > mf.size)
+            break;
+        RoomInfo info;
+        if (parse_room(mf.data, mf.size, r_u32(mf.data + room->payload_off + 4 + i * 4), info) != 0 ||
+            info.go_count == 0)
+            continue;
+        size_t entries = info.old_go_ptr + 4 + (size_t)info.go_count * 4;
+        if (info.old_tiles_ptr > entries && (info.old_tiles_ptr - entries) % info.go_count == 0)
+            stored = (info.old_tiles_ptr - entries) / info.go_count;
+        else
+            stored = SIZE_MAX;
+    }
+    mapped_file_close(&mf);
+    if (!stored) {
+        Gmtoolkit::tprint("[ROOM] No room instances.\n");
+        return 0;
+    }
+    if (stored == GAMEOBJECT_SIZE_GMS2) {
+        Gmtoolkit::tprint("[ROOM] Room instances already use the GMS2 record.\n");
+        return 0;
+    }
+    if (stored != old_size) {
+        Gmtoolkit::err("Room instance records are %zu bytes, expected %zu for bytecode %u", stored, old_size, bytecode);
+        return -1;
+    }
+    return grow_room(path, old_size, GAMEOBJECT_SIZE_GMS2,
+                     old_size == GAMEOBJECT_SIZE_BC15 ? record_bc15_to_gms2 : record_bc16_to_gms2, 0x80, false);
 }
 
 int set_bytecode_version(const char* path, int target) {

@@ -18,6 +18,8 @@ A native C++ replacement for the .NET + Python stack that GameMaker ports histor
 
 * **`--bytecode-version N`** — retarget `GEN8.BytecodeVersion` (e.g. 15 -> 16 for older runtimes that need it).
 
+* **`--gms2-room-instances`** — rewrite a GMS 1.x file's room instances as the 48-byte GMS2 record, for a GMS 1.x game on a GMS2 runner.
+
 ## Using a configuration file
 
 A json file can be passed to GMToolkit to outline the jobs it will perform. Every key is optional; unknown keys are ignored. The example below uses every recognised key with a real value so it doubles as a reference of the supported schema.
@@ -26,6 +28,7 @@ A json file can be passed to GMToolkit to outline the jobs it will perform. Ever
 {
   "game":                 "data.win",
   "target_bytecode":      16,
+  "gms2_room_instances":  false,
   "externalize_textures": "textures",
   "block":                "4x4",
   "quality":              "medium",
@@ -66,6 +69,7 @@ Keys and their meaning:
 | ------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `game`                                | string           | Sanity check: must match `GEN8.FileName` on disk, otherwise the run aborts. Useful as a guardrail against pointing the config at the wrong file. |
 | `target_bytecode`                     | int              | Retarget `GEN8.BytecodeVersion` (e.g. `15` -> `16`). `0` leaves it alone.                                                    |
+| `gms2_room_instances`                 | bool             | Rewrite GMS 1.x room instances as the GMS2 record, for a GMS2 runner. No-op on GMS2 files and on files already rewritten.    |
 | `externalize_textures`                | string (dir)     | Run the texture-externalize transform; PVR files land in this directory.                                                     |
 | `block`                               | string           | ASTC block size: `4x4`, `5x5`, `6x6`.                                                                                        |
 | `quality`                             | string           | astcenc preset: `fastest`, `fast`, `medium`, `thorough`.                                                                     |
