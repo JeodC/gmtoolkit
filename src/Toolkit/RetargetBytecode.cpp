@@ -125,6 +125,7 @@ static int parse_room(const uint8_t* buf, size_t buf_len, size_t room_off, RoomI
 
 // Bytecode 16 adds a u32 tail (PreCreateCodeId, 0xFFFFFFFF for "none") to each GameObject record.
 // Walk ROOM, expand every GO entry by 4 bytes, and fix up the in-room pointer table to match.
+// The chunk is padded so the chunks after it move by a multiple of 0x80, which keeps TXTR blobs aligned.
 static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room_payload_off, size_t room_payload_size,
                                  uint8_t** out_new_bytes, size_t* out_new_size, size_t* out_total_shift) {
     if (room_payload_size < 4)
@@ -161,8 +162,10 @@ static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room
         shift_at[i] = total_shift;
         total_shift += (size_t)rooms[i].go_count * 4;
     }
+    size_t tail_shift = (total_shift + 0x7F) & ~(size_t)0x7F;
+    size_t room_payload_end = room_payload_off + room_payload_size;
 
-    size_t new_payload_size = room_payload_size + total_shift;
+    size_t new_payload_size = room_payload_size + tail_shift;
     uint8_t* out = (uint8_t*)malloc(new_payload_size);
     if (!out)
         return -1;
@@ -186,6 +189,11 @@ static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room
 #define SRC(off) (win + (off))
 
         memcpy(DST(dst_off), SRC(src_off), ROOM_HEADER_SIZE_GMS1);
+        for (size_t f = 0; f < 8; f += 4) { // name and caption point into STRG, which moves
+            uint32_t s = r_u32(DST(dst_off + f));
+            if (s >= room_payload_end)
+                w_u32(DST(dst_off + f), (uint32_t)(s + tail_shift));
+        }
         w_u32(DST(dst_off + ROOM_HDR_BACKGROUNDS), (uint32_t)(r.old_bg_ptr + shift_at[i]));
         w_u32(DST(dst_off + ROOM_HDR_VIEWS), (uint32_t)(r.old_views_ptr + shift_at[i]));
         w_u32(DST(dst_off + ROOM_HDR_GAMEOBJECTS), (uint32_t)(r.old_go_ptr + shift_at[i]));
@@ -234,7 +242,7 @@ static int rebuild_room_15_to_16(const uint8_t* win, size_t win_len, size_t room
 
     *out_new_bytes = out;
     *out_new_size = new_payload_size;
-    *out_total_shift = total_shift;
+    *out_total_shift = tail_shift;
     return 0;
 }
 
@@ -484,6 +492,8 @@ static int upgrade_15_to_16(const char* path) {
     (void)threshold_for_tail;
 
     for (auto& c : new_chunks) {
+        if (memcmp(c.name, "ROOM", 4) == 0)
+            continue; // rebuild_room_15_to_16 moved its name and caption pointers
         if (memcmp(c.name, "TXTR", 4) == 0) {
             fix_txtr_blob_offs(out, c.payload_off, c.payload_size, (int32_t)total_shift);
             continue;
@@ -512,7 +522,18 @@ static int upgrade_15_to_16(const char* path) {
             continue;
         if (memcmp(c.name, "GLOB", 4) == 0)
             continue;
-        scan_and_bump_pointers(out, c.payload_off, c.payload_size, old_pointer_targets, (int32_t)total_shift);
+        if (memcmp(c.name, "TPAG", 4) == 0)
+            continue; // no pointers in its entries
+        // Pointer tables after ROOM were shifted above. Scanning them again bumps any that now equal an old target.
+        size_t skip = 0;
+        bool versioned = is_versioned_listchunk(c.name);
+        if (c.header_off >= room->header_off + 8 + new_room_size && (versioned || is_listchunk_with_ptrtable(c.name))) {
+            size_t head = versioned ? 4 : 0;
+            if (c.payload_size >= head + 4)
+                skip = std::min(c.payload_size, head + 4 + (size_t)r_u32(out + c.payload_off + head) * 4);
+        }
+        scan_and_bump_pointers(out, c.payload_off + skip, c.payload_size - skip, old_pointer_targets,
+                               (int32_t)total_shift);
     }
 
     size_t append_off = tail_new_start + tail_len;
