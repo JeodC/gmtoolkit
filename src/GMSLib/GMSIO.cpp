@@ -99,6 +99,8 @@ static int ParseVARI(GMSData& D) {
         return 0;
     const std::uint8_t* B = D.Buffer.data() + It->second.PayloadOffset;
     std::size_t Sz = It->second.PayloadSize;
+    if (Sz == 0)
+        return 0; // empty in YYC builds
     std::size_t Pos = 0;
     // Bytecode 15+ prepends a 12-byte header (counts of instance/var/local
     // entries); older versions dive straight into the entries.
@@ -187,6 +189,8 @@ static int ParseCODE(GMSData& D) {
     std::size_t EntrySize = Has23Offset ? 20 : 16;
     const std::uint8_t* B = D.Buffer.data() + It->second.PayloadOffset;
     std::size_t Sz = It->second.PayloadSize;
+    if (Sz == 0)
+        return 0; // empty in YYC builds
     if (Sz < 4)
         return -1;
     std::uint32_t Count = r_u32(B);
